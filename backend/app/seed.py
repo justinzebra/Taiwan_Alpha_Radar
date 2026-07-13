@@ -7,6 +7,7 @@ Can be invoked standalone (``python -m app.seed``) or from the app lifespan.
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import date
 
 from sqlalchemy import inspect, text
@@ -18,6 +19,9 @@ import app.models  # noqa: F401  (registers all tables on Base.metadata)
 from app.services.pipeline import run_daily_pipeline, sync_universe
 
 logger = logging.getLogger(__name__)
+
+_seed_lock = threading.Lock()
+_seed_thread: threading.Thread | None = None
 
 
 def init_db() -> None:
@@ -82,6 +86,33 @@ def seed_if_empty() -> None:
         run_daily_pipeline(db, today)
     finally:
         db.close()
+
+
+def _seed_worker() -> None:
+    """Run startup refresh without delaying API readiness."""
+    if not _seed_lock.acquire(blocking=False):
+        logger.info("Startup refresh skipped: another refresh is already running.")
+        return
+    try:
+        seed_if_empty()
+    except Exception:  # noqa: BLE001 - background failure must not stop the API
+        logger.exception("Background startup refresh failed.")
+    finally:
+        _seed_lock.release()
+
+
+def seed_in_background() -> threading.Thread | None:
+    """Start an idempotent daemon refresh and return immediately."""
+    global _seed_thread
+    if _seed_thread is not None and _seed_thread.is_alive():
+        return _seed_thread
+    _seed_thread = threading.Thread(
+        target=_seed_worker,
+        name="startup-data-refresh",
+        daemon=True,
+    )
+    _seed_thread.start()
+    return _seed_thread
 
 
 def main() -> None:
