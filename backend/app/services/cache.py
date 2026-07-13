@@ -17,7 +17,10 @@ try:
     import redis
 
     _client: "redis.Redis | None" = redis.from_url(
-        settings.redis_url, decode_responses=True, socket_connect_timeout=1
+        settings.redis_url,
+        decode_responses=True,
+        socket_connect_timeout=0.2,
+        socket_timeout=0.2,
     )
 except Exception as exc:  # noqa: BLE001
     logger.warning("Redis unavailable, caching disabled: %s", exc)
@@ -25,22 +28,26 @@ except Exception as exc:  # noqa: BLE001
 
 
 def cache_get(key: str) -> Any | None:
+    global _client
     if _client is None:
         return None
     try:
         raw = _client.get(key)
         return json.loads(raw) if raw else None
     except Exception:  # noqa: BLE001
+        logger.info("Redis unavailable; disabling cache for this process.")
+        _client = None
         return None
 
 
 def cache_set(key: str, value: Any, ttl: int | None = None) -> None:
+    global _client
     if _client is None:
         return
     try:
         _client.setex(key, ttl or settings.cache_ttl_seconds, json.dumps(value))
     except Exception:  # noqa: BLE001
-        pass
+        _client = None
 
 
 def cache_clear(prefix: str = "tar:") -> None:

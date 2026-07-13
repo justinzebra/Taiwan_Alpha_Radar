@@ -394,6 +394,7 @@ def build_predictions(
     is_preview: bool = False,
     price_status: str = "final_close",
     price_timestamp: datetime | None = None,
+    target_dates: set[date] | None = None,
 ) -> int:
     """Generate recent predictions using only information available that day."""
     methodology = _normalize_methodology(methodology)
@@ -446,6 +447,8 @@ def build_predictions(
             stock.market_cap_billion,
         )
         for index in range(start, len(prices)):
+            if target_dates is not None and prices[index].trade_date not in target_dates:
+                continue
             if prices[index].close <= 0:
                 continue
             window = prices[: index + 1]
@@ -629,6 +632,13 @@ def build_all_predictions(
     lookback_days: int = 120,
     data_source: str = DATA_SOURCE,
 ) -> int:
+    has_existing = db.execute(select(DailyPrediction.id).limit(1)).scalar_one_or_none()
+    target_dates = None
+    if has_existing is not None:
+        latest_price_date = db.execute(
+            select(func.max(DailyPrice.trade_date))
+        ).scalar_one_or_none()
+        target_dates = {latest_price_date} if latest_price_date is not None else set()
     total = 0
     for methodology in (
         METHODOLOGY_V1,
@@ -640,6 +650,7 @@ def build_all_predictions(
             lookback_days=lookback_days,
             data_source=data_source,
             methodology=methodology,
+            target_dates=target_dates,
         )
     return total
 
@@ -654,6 +665,14 @@ def evaluate_predictions(
     predictions = db.execute(
         select(DailyPrediction).where(DailyPrediction.methodology == methodology)
     ).scalars().all()
+    existing_outcomes = {
+        (row.prediction_id, row.horizon_days)
+        for row in db.execute(
+            select(PredictionOutcome)
+            .join(DailyPrediction)
+            .where(DailyPrediction.methodology == methodology)
+        ).scalars()
+    }
     prices_by_stock: dict[str, list[DailyPrice]] = {}
     for stock_id in {prediction.stock_id for prediction in predictions}:
         prices_by_stock[stock_id] = db.execute(
@@ -679,6 +698,8 @@ def evaluate_predictions(
         if prediction.entry_close <= 0:
             continue
         for horizon in horizons:
+            if (prediction.id, horizon) in existing_outcomes:
+                continue
             exit_index = index + horizon
             if exit_index >= len(prices):
                 continue
@@ -688,13 +709,6 @@ def evaluate_predictions(
             raw[key] = (prediction, exit_price, return_pct)
             benchmark_groups[(prediction.prediction_date, horizon)].append(return_pct)
 
-    prediction_ids = [prediction.id for prediction in predictions]
-    if prediction_ids:
-        db.execute(
-            delete(PredictionOutcome).where(
-                PredictionOutcome.prediction_id.in_(prediction_ids)
-            )
-        )
     for (_, horizon), (prediction, exit_price, return_pct) in raw.items():
         benchmark = sum(
             benchmark_groups[(prediction.prediction_date, horizon)]

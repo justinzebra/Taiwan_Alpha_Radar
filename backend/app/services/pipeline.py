@@ -29,6 +29,7 @@ from app.alpha import (
 )
 from app.alpha.stock_score import StockScoreResult
 from app.collectors import get_collectors
+from app.collectors.base import PriceCollector
 from app.collectors.market.intraday_snapshot_collector import (
     TwseMisIntradaySnapshotCollector,
 )
@@ -46,6 +47,7 @@ from app.models import (
     PredictionOutcome,
 )
 from app.domain.universe import UNIVERSE
+from app.domain.simulator import Candle
 from app.services.backtest import (
     build_all_predictions,
     build_intraday_preview_predictions,
@@ -56,6 +58,49 @@ logger = logging.getLogger(__name__)
 
 # How many top stocks get a freshly generated AI report each run.
 AI_REPORT_TOP_N = 10
+
+
+class _IncrementalPriceCollector(PriceCollector):
+    """Reuse persisted history and ask the remote source only for the tail."""
+
+    def __init__(self, db: Session, remote: PriceCollector):
+        self._remote = remote
+        self._history: dict[str, list[Candle]] = {}
+        rows = db.execute(
+            select(DailyPrice).order_by(DailyPrice.stock_id, DailyPrice.trade_date)
+        ).scalars()
+        for row in rows:
+            self._history.setdefault(row.stock_id, []).append(
+                Candle(
+                    row.trade_date,
+                    row.open,
+                    row.high,
+                    row.low,
+                    row.close,
+                    row.volume,
+                    row.change_pct,
+                )
+            )
+
+    def fetch_history(self, stock_id: str, end: date, days: int) -> list[Candle]:
+        persisted = [c for c in self._history.get(stock_id, []) if c.trade_date <= end]
+        if not persisted:
+            fetched = self._remote.fetch_history(stock_id, end, days)
+        else:
+            gap_days = max(1, (end - persisted[-1].trade_date).days)
+            fetched = self._remote.fetch_history(
+                stock_id,
+                end,
+                min(days, gap_days + 5),
+            )
+        merged = {c.trade_date: c for c in persisted}
+        merged.update({c.trade_date: c for c in fetched})
+        result = [merged[key] for key in sorted(merged) if key <= end]
+        self._history[stock_id] = result
+        return result[-days:]
+
+    def fetch_index(self, index_id: str, end: date, days: int) -> list[Candle]:
+        return self._remote.fetch_index(index_id, end, days)
 
 
 def sync_universe(db: Session) -> None:
@@ -90,19 +135,23 @@ def sync_universe(db: Session) -> None:
 def _persist_prices(db: Session, engine: StockScoreEngine, as_of: date) -> None:
     """Persist the most recent ``price_history_to_store`` candles per stock."""
     store_days = settings.market_history_days
+    stock_ids = [meta.stock_id for meta in UNIVERSE]
+    existing = {
+        (row.stock_id, row.trade_date): row
+        for row in db.execute(
+            select(DailyPrice).where(DailyPrice.stock_id.in_(stock_ids))
+        ).scalars()
+    }
     for meta in UNIVERSE:
         candles = engine.collectors.price.fetch_history(
             meta.stock_id, as_of, settings.market_history_days
         )
         for c in candles[-store_days:]:
-            row = db.execute(
-                select(DailyPrice)
-                .where(DailyPrice.stock_id == meta.stock_id)
-                .where(DailyPrice.trade_date == c.trade_date)
-            ).scalar_one_or_none()
+            row = existing.get((meta.stock_id, c.trade_date))
             if row is None:
                 row = DailyPrice(stock_id=meta.stock_id, trade_date=c.trade_date)
                 db.add(row)
+                existing[(meta.stock_id, c.trade_date)] = row
             row.open = c.open
             row.high = c.high
             row.low = c.low
@@ -126,20 +175,30 @@ def _persist_institutional_flows(
         .limit(settings.prediction_lookback_days + 20)
     ).scalars().all()
     count = 0
+    stock_ids = [meta.stock_id for meta in UNIVERSE]
+    date_set = set(dates)
+    existing = {
+        (row.stock_id, row.trade_date): row
+        for row in db.execute(
+            select(DailyInstitutionalFlow)
+            .where(DailyInstitutionalFlow.stock_id.in_(stock_ids))
+            .where(DailyInstitutionalFlow.trade_date.in_(date_set))
+        ).scalars()
+    }
     for trade_date in dates:
         for meta in UNIVERSE:
+            row = existing.get((meta.stock_id, trade_date))
+            if row is not None:
+                count += 1
+                continue
             flow = engine.collectors.institutional.fetch_flow(meta.stock_id, trade_date)
-            row = db.execute(
-                select(DailyInstitutionalFlow)
-                .where(DailyInstitutionalFlow.stock_id == meta.stock_id)
-                .where(DailyInstitutionalFlow.trade_date == trade_date)
-            ).scalar_one_or_none()
             if row is None:
                 row = DailyInstitutionalFlow(
                     stock_id=meta.stock_id,
                     trade_date=trade_date,
                 )
                 db.add(row)
+                existing[(meta.stock_id, trade_date)] = row
             row.data_source = getattr(engine.collectors.institutional, "source", "mock")
             row.foreign_net = flow.foreign_net
             row.trust_net = flow.trust_net
@@ -289,6 +348,15 @@ def run_daily_pipeline(db: Session, as_of: date) -> dict:
     _prepare_data_source(db, settings.data_provider)
 
     collectors = get_collectors(settings.data_provider)
+    if settings.data_provider == "official_close":
+        collectors = type(collectors)(
+            price=_IncrementalPriceCollector(db, collectors.price),
+            institutional=collectors.institutional,
+            financial=collectors.financial,
+            news=collectors.news,
+            price_source=collectors.price_source,
+            other_sources=collectors.other_sources,
+        )
     engine = StockScoreEngine(
         collectors,
         history_days=min(settings.seed_days_of_history, settings.market_history_days),

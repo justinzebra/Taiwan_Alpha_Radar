@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import api_router
 from app.config import settings
 from app.scheduler.jobs import shutdown_scheduler, start_scheduler
-from app.seed import init_db, seed_if_empty
+from app.seed import init_db, seed_in_background
 
 logging.basicConfig(
     level=logging.INFO,
@@ -27,12 +27,9 @@ logger = logging.getLogger("taiwan_alpha_radar")
 async def lifespan(app: FastAPI):
     logger.info("Starting %s ...", settings.app_name)
     init_db()
-    if settings.auto_seed_on_startup:
-        try:
-            seed_if_empty()
-        except Exception:  # noqa: BLE001 - app should still start if seed fails
-            logger.exception("Seeding failed; API will return 503 until data exists.")
     start_scheduler()
+    if settings.auto_seed_on_startup:
+        seed_in_background()
     yield
     shutdown_scheduler()
     logger.info("Shutdown complete.")
